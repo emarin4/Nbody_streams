@@ -5,6 +5,221 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Time-dependent `UniformAcceleration` on the GPU.**  `UniformAccelerationGPU`
+  previously accepted only constant `ax/ay/az`, which meant the form actually
+  used in practice — `agama.Potential(type='UniformAcceleration', file=accMW)`,
+  the non-inertial MW-frame term from an infalling LMC — had no GPU equivalent.
+  It now takes `file=`, accepting the same inputs Agama does:
+
+  ```python
+  accMW = np.loadtxt('accMW_McM17streams')     # (T, 4): t, ax, ay, az
+  pot   = PotentialGPU(type='UniformAcceleration', file=accMW)
+  F     = pot.force(xyz, t=-3.5)
+  ```
+
+  A `(T,4)` table is interpolated with a **natural** cubic spline plus Agama's
+  Hyman (1983) regularization filter, reproducing `agama.Spline(t, a, reg=True)`
+  to machine precision — deliberately *not* SciPy's default `not-a-knot` spline,
+  which differs near the endpoints and around sharp jumps.  A `(T,7)` table
+  `[t, a, da/dt]` uses a cubic Hermite spline.  Outside the tabulated range the
+  acceleration is extrapolated linearly from the endpoint value and slope, as in
+  Agama.  Accepted as an array or a file path, through `PotentialGPU(type=...)`,
+  a `[Potential]` INI section (relative paths resolved against the INI), or a
+  component dict.
+
+  Interpolation is a CPU-side O(log T) lookup once per call, so a time-dependent
+  instance costs a flat ~2–7 µs more per `force()` than a constant one,
+  independent of N.  Verified against Agama CPU at ~1e-14 (potential) and
+  ~1e-15 (force) in `tests/test_uniform_acceleration.py`.
+
+
+- **Optional trailing time axis on the coefficient dataclasses.**
+  `MultipoleCoefs` and `CylSplineCoefs` now hold either a single snapshot or a
+  whole time series in the *same* class.  Time is always the last array axis
+  and always optional; the new `times` field is appended last with default
+  `None`, so every existing positional construction and every existing call
+  keeps working unchanged.  `phi` becomes `(nR, n_lm, nt)` / `(nR, nz, nt)`
+  when a time axis is present.
+
+  There is no separate series reader and no separate series class:
+  `read_coefs` / `read_mult_coefs` / `read_cylspl_coefs` gained a `times=`
+  argument and a `group_name` that accepts a plain `str` (one snapshot,
+  unchanged), `"all"`, or an explicit sequence of group names.  `source`
+  additionally accepts an Agama Evolving `.ini` and a sequence of paths or raw
+  coef strings.  Times resolve as: explicit argument, then the `.h5` root
+  `times` dataset, then the `.ini` timestamps — never an invented index axis.
+
+  New on both classes: `has_time_axis`, `n_times`, `copy`, `snapshot(i)` /
+  `__getitem__`, `validate`, `with_times`, `to_coef_strings`, `to_coef_files`,
+  `to_h5`, `to_evolving_ini`, `materialize_potential`; `column(l, m)` on
+  Multipole.  New module-level `stack_coefs(items, times)`.
+  `load_agama_evolving_potential` accepts a coef object carrying a time axis
+  and a `Sequence[Coefs | str]`.
+
+  Grids and labels are never interpolated: stacking snapshots whose `R_grid`,
+  `z_grid`, `lm_labels`, `m_values` or header `metadata` differ is a hard
+  error, as is mixing expansion types.  Direct field assignment stays legal and
+  `validate()` catches the damage, naming the offending field and both shapes;
+  it runs at the top of every write and materialize entry point.
+
+- **`refine_times` and `spline_resample_coefs`** (`agama_helper._fire`) —
+  opt-in cubic-spline resampling of a coefficient time series onto an arbitrary
+  new time grid, built on `agama.Spline`.  The package itself never
+  interpolates coefficients; these are a convenience wrapper around
+  `with_times`.  `agama.Spline` is a *natural* cubic spline:
+  `scipy.interpolate.CubicSpline` matches it to ~4e-16 only with
+  `bc_type="natural"`, while scipy's default `"not-a-knot"` differs by up to
+  ~6e-3 relative near the endpoints on real coefficient series, so no scipy
+  fallback is applied.  `refine_times` subdivides each interval rather than
+  using a global `linspace`, which keeps the original nodes — FIRE snapshot
+  cadence is uneven (~12x spread on m12i).
+
+- **`examples/coef_time_axis.ipynb`** — end-to-end walkthrough on a
+  301-snapshot potential: reading, round-trips, materialization, the GPU fast
+  path, zeroing across a series, and spline resampling.  Point `POT_DIR` (or
+  `NBODY_STREAMS_POT_DIR`) at your own coefficient archives; the models are not
+  shipped with the package.
+
+### Changed
+
+- **`MultipoleCoefs.to_coef_string()` raises when `dphi_dr is None`.**  Agama
+  fails with `RuntimeError: Error loading Multipole potential` on a
+  `#Phi`-only Multipole file, so writing one is now refused up front rather
+  than deferred to load time.  A `#Phi`-only *CylSpline* file does load (Agama
+  reconstructs the derivatives, ~7e-5 relative error on `Phi`) and stays a
+  legal fallback.
+
+- **`load_agama_evolving_potential(..., gpu=True)` skips the text round-trip**
+  when the source is already a coefficient object, feeding the arrays straight
+  to `_build_multipole_data` / `_build_cylspline_data`.  This is
+  precision-preserving, not merely faster: the text format writes `%.13g` /
+  `%.14g`, which truncates float64.  Verified bit-identical potential and force
+  against the string path on fixtures quantised to the text format.
+
+### Fixed
+
+- **`agama_helper` no longer needs CuPy to import.**  CuPy is an optional extra
+  (`nbody_streams[cuda]`), but `agama_helper/__init__.py` imported
+  `PotentialGPU` from `_potential.py`, which raised `ImportError` at module
+  level when CuPy was absent.  On a CPU-only install that took the whole
+  subpackage down: the guard in `nbody_streams/__init__.py` swallowed the error
+  and `nbody_streams.agama_helper` simply did not exist, so a user who only
+  wanted `read_coefs` or `load_agama_potential` — neither of which touches the
+  GPU — got an `AttributeError` with no hint about the cause.
+
+  CuPy access now goes through `agama_helper/_cupy.py`, which exports the real
+  module when available and a stub otherwise.  The stub raises a descriptive
+  `ImportError` (naming `pip install 'nbody_streams[cuda]'`) on attribute
+  access, except for the kernel constructors — `ElementwiseKernel`,
+  `RawKernel`, `RawModule`, `ReductionKernel`, `fuse` — which return a
+  placeholder that raises only when the kernel is called.  That exception is
+  what lets `_analytic_potentials.py`, with ~35 module-level
+  `cp.ElementwiseKernel` definitions, import on a CPU-only box.  Instantiating
+  any GPU potential fails immediately via `_GPUPotBase.__new__`, rather than
+  deep inside a kernel launch.
+
+  `agama_helper.CUPY_AVAILABLE` reports whether the GPU paths are usable.
+  Nothing changes on a GPU install.  `tests/test_no_cupy.py` runs the CPU-only
+  import and round-trip checks in a subprocess with `import cupy` blocked.
+
+- **`file=` was silently dropped for `UniformAcceleration`.**
+  `PotentialGPU(type='UniformAcceleration', file=acc)` ignored `file=` — only
+  `CylSpline` and `Multipole` honoured it — and returned a zero-acceleration
+  no-op instead of raising.  Simulations built this way ran with no reflex
+  acceleration at all, with nothing in the output to indicate it.
+
+- **`center=` and `scale=` used the wrong cubic spline.**
+  `ShiftedPotentialGPU` interpolated time-varying centers with
+  `scipy.interpolate.CubicSpline(bc_type='not-a-knot')` and `ScaledPotentialGPU`
+  did the same for `scale`/`ampl`.  Agama reads `center=`, `scale=` and the
+  `UniformAcceleration` table through one `readTimeDependentArray`, which builds
+  a **natural** cubic spline with the Hyman (1983) regularization filter — a
+  different curve.  On a 40-sample LMC-like trajectory the two differed by up to
+  44 pc in position (186 pc at 20 samples, sub-pc by ~300); the discrepancy grows
+  as the trajectory is subsampled, and the docstring's own example subsamples by
+  100.  All three inputs now share one `_AgamaTimeSpline`, matching
+  `agama.Spline(..., reg=True)` to machine precision, with Agama's linear
+  extrapolation beyond the endpoints.  The `(T,7)` Hermite path is unchanged in
+  kind.  As a side effect the interpolation is ~3x cheaper per call (1.3–1.9 µs
+  vs 3.9–5.4 µs), since it avoids SciPy's per-call array overhead.
+
+  The pre-existing tests only asserted that `ShiftedPotentialGPU` came back from
+  the factory and never compared trajectory values against Agama, so nothing
+  caught this; `tests/test_time_modifiers.py` now covers `center=`, `scale=` and
+  the combined stack numerically.
+
+  **This changes results** for any run using a time-varying `center=` or
+  `scale=`.
+
+- **`PotentialGPU(agama_pot)` returned the Agama CPU object unchanged.**
+  The duck-typed "already a GPU potential" pass-through (`.potential` and
+  `.force` are callable) matched `agama.Potential` first, shadowing the
+  conversion branch below it and making that branch dead code.  Every
+  documented `PotentialGPU(<agama.Potential>)` call — including
+  `PotentialGPU(agama.Potential(type='Spheroid', ...))` in the docs — silently
+  produced a CPU potential.  Agama potentials are now matched before the
+  pass-through, so exportable types (Multipole, CylSpline, Spheroid, King)
+  convert as documented and Agama analytic types raise the existing explanatory
+  error instead of quietly degrading to CPU.
+
+- **`read_cylspl_coefs` was section-blind.**  An Agama CylSpline export carries
+  three sections — `#Phi`, `#dPhi/dR` and `#dPhi/dz` — each repeating the full
+  set of `\t#m` blocks.  The parser scanned every `#m` line across the whole
+  file and overwrote `m_start[m]` each time, so it landed on the *last*
+  section: `phi` silently held the `dPhi/dz` table and `m_values` came back
+  duplicated (`[0,0,0,2,2,2,4,4,4]` on a real `mmax=4` export), with no
+  exception raised.  The stream is now split on the section markers before the
+  `#m` blocks are scanned, and the new `dphi_dR` / `dphi_dz` fields hold their
+  own sections.
+
+  **This changes existing CylSpline results** for any file with more than one
+  section — i.e. anything produced by `fit_potential` via `Potential.export()`.
+  `#Phi`-only files (including the 2021-era FIRE archives) parse exactly as
+  before and give `dphi_dR is None` / `dphi_dz is None`.
+
+- **`read_coefs` mis-paired stored times with an explicit `group_name`.**  The
+  fallback to the archive's root `times` dataset used file order, so an
+  explicit group list that reordered the archive silently paired every snapshot
+  with the wrong time (lengths matched, so nothing raised).  Each requested
+  group's time is now taken from its canonical sorted position, and subsetting
+  works too.
+
+- **`zeroed()` shared the `times` array with its parent**, so relabelling the
+  filtered copy rewrote the original's time labels.
+
+- **`to_coef_files` / `to_h5` silently collapsed a series** when `name_fmt` /
+  `group_fmt` did not vary with the time index — every time overwrote the last,
+  and `to_coef_files` returned N identical paths.  A collapsing template is now
+  a hard error.
+
+- **GPU-tree snapshot schedule now matches the direct/CPU backends.**
+  `run_nbody_gpu_tree` derived its output cadence from
+  `snap_every = max(1, n_steps // snapshots)` and saved whenever
+  `current_step % snap_every == 0`.  When `snapshots` did not divide the step
+  count this wrote the wrong number of datasets and stopped short of
+  `time_end` — e.g. `time_start=7.90065004, time_end=13.799, dt=5e-4`
+  (`n_steps=11797`) with `snapshots=300` gave `snap_every=39`, **303**
+  datasets, and a last snapshot at step 11778 instead of 11797.  The tree
+  backend now builds the same `snapshot_steps =
+  np.round(np.linspace(0, n_steps, snapshots))` array as `run_nbody_gpu`
+  (`nbody_streams/run.py`) and drains it with the same
+  `while snapshot_counter < len(snapshot_steps) and current_step >=
+  snapshot_steps[snapshot_counter]` loop, including the initial-step save and
+  `np.searchsorted(..., side="left")` resume for `continue_run=True`.
+  Result: exactly `snapshots` datasets, 0-based ids `000..snapshots-1`
+  (unchanged — `ParticleReader` depends on 0-based ids), last snapshot at
+  `time_end`, and snapshot ids/times identical to the direct-sum backend for
+  the same `(time_start, time_end, dt, snapshots)`.  `snap_every` is gone and
+  the verbose banner no longer reports it.
+- New regression test `tests/test_snapshot_schedule.py` runs both GPU
+  backends over the same interval and asserts identical ids, exact count, and
+  matching `snap_time` attributes — covering the non-dividing 11797/300 case
+  and `snapshots=1`.
+
 ## [2.3.0] - 2026-05-12
 
 ### Added
